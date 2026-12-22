@@ -30,7 +30,8 @@ def _account_for_entry(entry_id: str, account: str | None):
 def list_accounts() -> list[dict]:
     return [{"name": a.name, "provider": a.provider,
              "imap_host": a.imap_host, "smtp_host": a.smtp_host,
-             "signed_in": a.token_file.exists()}
+             "signed_in": (a.token_file.exists()
+                           or a.encrypted_token_file.exists())}
             for a in load_accounts()]
 
 

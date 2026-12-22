@@ -118,3 +118,15 @@ def test_gmail_special_use_labels():
     assert resolve_folder(conn, "starred") == "[Gmail]/Starred"
     assert resolve_folder(conn, "INBOX") == "INBOX"
     assert resolve_folder(conn, "Receipts") == "Receipts"
+
+
+def test_list_accounts_signed_in_for_encrypted_gmail_token():
+    from thunderbird_email_mcp import tools
+    from thunderbird_email_mcp.config import save_account
+    acct = Account(name="towlyapp@gmail.com", provider="gmail")
+    save_account(acct)
+    assert tools.list_accounts()[0]["signed_in"] is False
+    auth._store(acct, {"refresh_token": "r", "access_token": "a",
+                       "expires_in": 3600})
+    assert not acct.token_file.exists()          # gmail: encrypted only
+    assert tools.list_accounts()[0]["signed_in"] is True
