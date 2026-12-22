@@ -24,6 +24,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="your own Azure app registration client ID "
                          "(default: Thunderbird public ID, with warning)")
     pl.add_argument("--tenant", default="common")
+    pl.add_argument("--client-secrets", default="",
+                    help="Gmail: path to your Google client_secret.json "
+                         "(default ~/.config/tb-email/client_secret.json)")
     auth_sub.add_parser("list", help="list configured accounts")
 
     pq = sub.add_parser("query")
@@ -47,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     try:
         if args.command == "auth" and args.auth_command == "login":
+            if args.client_secrets:
+                import os
+                os.environ["TB_EMAIL_GOOGLE_CLIENT_SECRETS"] = \
+                    args.client_secrets
             account = Account(name=args.account, provider=args.provider,
                               client_id=args.client_id, tenant=args.tenant)
             auth.login(account, flow=args.flow)

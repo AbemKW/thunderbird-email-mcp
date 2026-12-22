@@ -14,7 +14,11 @@ from .filters import matches_client, safe_filename, to_imap_search
 from .ids import decode_entry_id, encode_entry_id
 
 SPECIAL_USE = {"drafts": "\\Drafts", "sent": "\\Sent",
-               "trash": "\\Trash", "junk": "\\Junk", "inbox": "\\Inbox"}
+               "trash": "\\Trash", "junk": "\\Junk", "inbox": "\\Inbox",
+               # Gmail labels via SPECIAL-USE (RFC 6154); names like
+               # "[Gmail]/Sent Mail" are localized, never hardcode.
+               "all": "\\All", "important": "\\Important",
+               "starred": "\\Flagged", "flagged": "\\Flagged"}
 
 
 def connect(account: Account) -> imaplib.IMAP4_SSL:
@@ -56,8 +60,18 @@ def special_folder(conn, kind: str) -> str:
         if flag in f["flags"]:
             return f["name"]
     fallbacks = {"inbox": "INBOX", "drafts": "Drafts", "sent": "Sent",
-                 "trash": "Trash", "junk": "Junk"}
+                 "trash": "Trash", "junk": "Junk", "all": "[Gmail]/All Mail",
+                 "important": "[Gmail]/Important",
+                 "starred": "[Gmail]/Starred", "flagged": "[Gmail]/Starred"}
     return fallbacks[kind]
+
+
+def resolve_folder(conn, folder: str) -> str:
+    """Alias (sent/drafts/all/starred/...) -> real SPECIAL-USE name."""
+    kind = folder.strip().lower()
+    if kind in SPECIAL_USE:
+        return special_folder(conn, kind)
+    return folder
 
 
 def _uidvalidity(conn) -> int | None:
@@ -88,6 +102,7 @@ def query(account: Account, flt: dict | None = None, *, limit: int = 20,
           folder: str = "INBOX", order_by: str = "received_desc") -> list[dict]:
     conn = connect(account)
     try:
+        folder = resolve_folder(conn, folder)
         conn.select(folder, readonly=True)
         validity = _uidvalidity(conn)
         typ, data = conn.uid("SEARCH", None, *to_imap_search(flt))

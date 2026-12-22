@@ -26,6 +26,13 @@ def config_dir() -> Path:
                                Path.home() / ".config" / "tb-email"))
 
 
+def google_client_secrets_file() -> Path:
+    """Own Google Cloud OAuth client (Fitbit-style). 0600, never in git."""
+    return Path(os.environ.get(
+        "TB_EMAIL_GOOGLE_CLIENT_SECRETS",
+        config_dir() / "client_secret.json"))
+
+
 def ensure_private_dir(path: Path) -> Path:
     path.mkdir(parents=True, exist_ok=True)
     os.chmod(path, 0o700)
@@ -64,6 +71,10 @@ class Account:
     def token_file(self) -> Path:
         safe = self.name.replace("/", "_").replace("@", "_at_")
         return config_dir() / "tokens" / f"{safe}.json"
+
+    @property
+    def encrypted_token_file(self) -> Path:
+        return self.token_file.with_suffix(".json.enc")
 
     def resolved_client_id(self) -> tuple[str, bool]:
         """(client_id, is_thunderbird_default). Env > account > default."""

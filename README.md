@@ -5,12 +5,11 @@ Kerod's Windows `email-mcp` (classic Outlook COM), with Thunderbird
 OAuth as the account-authorization door and IMAP/SMTP XOAUTH2 as the
 engine. Built to run on a VPS (Omnis home) and on Alfred's VM.
 
-Status: Phase 0/1 implemented (OAuth auth-code+PKCE and device-code,
-0600 token store, IMAP XOAUTH2 query/read, SMTP send, stdio MCP with
-17 tools mirroring email-mcp; calendar is a Phase 3 stub). Public repo:
-https://github.com/AbemKW/thunderbird-email-mcp
-Not yet proven against the DSU tenant: Phase 0 is Abem's one sign-in
-test. If an admin-approval screen appears, stop; do not request consent.
+Status: Phase 0/1 implemented and DSU proven live Dec 22, 2026
+(consent passed, inbox queried from VPS). Gmail provider implemented:
+own Google Cloud OAuth client (`client_secret.json` 0600), paste-back
+sign-in, Fernet-encrypted token store, IMAP/SMTP XOAUTH2, SPECIAL-USE
+label resolution. See docs/GMAIL.md. Calendar is a Phase 3 stub.
 
 ## Why not just run Thunderbird headless and read its maildir?
 
@@ -57,6 +56,8 @@ tb-email auth login --account Abem.Woldesenbet@trojans.dsu.edu
 # Own Azure app registration instead of Thunderbird's public client ID:
 #   tb-email auth login --account ... --client-id <your-app-id>
 #   (or TB_EMAIL_CLIENT_ID env; default prints a warning)
+# Gmail (own Google client, paste-back; setup in docs/GMAIL.md)
+tb-email auth login --account towlyapp@gmail.com --provider gmail
 tb-email mcp   # stdio MCP server
 ```
 

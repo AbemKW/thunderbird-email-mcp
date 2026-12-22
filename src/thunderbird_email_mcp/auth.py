@@ -10,23 +10,29 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import secrets
+import stat
 import sys
 import time
 import urllib.parse
 import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import httpx
+from cryptography.fernet import Fernet, InvalidToken
 
-from .config import Account, write_private_json
+from .config import (Account, config_dir, ensure_private_dir,
+                     google_client_secrets_file, write_private_json)
 
 M365_SCOPES = ["https://outlook.office.com/IMAP.AccessAsUser.All",
                "https://outlook.office.com/SMTP.Send", "offline_access"]
 GMAIL_SCOPES = ["https://mail.google.com/"]
-# Google's installed-app flow needs its own client; Thunderbird's Google
-# client secret is not public, so gmail requires TB_EMAIL_CLIENT_ID +
-# TB_EMAIL_CLIENT_SECRET from your own Google Cloud project.
+# Gmail uses your OWN Google Cloud OAuth client (Fitbit-style):
+# client_secret.json at TB_EMAIL_GOOGLE_CLIENT_SECRETS or
+# ~/.config/tb-email/client_secret.json, mode 0600. No borrowed
+# Thunderbird Google client. See docs/GMAIL.md.
 GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN = "https://oauth2.googleapis.com/token"
 
@@ -35,7 +41,60 @@ class AuthError(RuntimeError):
     pass
 
 
+def load_google_client(path: Path | None = None) -> tuple[str, str]:
+    """(client_id, client_secret) from client_secret.json (0600)."""
+    f = path or google_client_secrets_file()
+    if not f.exists():
+        raise AuthError(
+            f"Google client secrets not found at {f}. Create your own "
+            "OAuth client in Google Cloud Console (Desktop app), download "
+            "client_secret.json there, chmod 600. See docs/GMAIL.md.")
+    if stat.S_IMODE(os.stat(f).st_mode) & 0o077:
+        os.chmod(f, 0o600)
+    try:
+        data = json.loads(f.read_text())
+    except (OSError, ValueError) as exc:
+        raise AuthError(f"cannot read {f}: {exc}") from exc
+    inner = data.get("installed") or data.get("web") or data
+    cid, secret = inner.get("client_id", ""), inner.get("client_secret", "")
+    if not cid or not secret:
+        raise AuthError(f"{f} lacks client_id/client_secret; download the "
+                        "Desktop-app client_secret.json from Google Cloud")
+    return cid, secret
+
+
+def _fernet() -> Fernet:
+    """Token encryption key: TB_EMAIL_TOKEN_KEY env or token.key (0600)."""
+    env = os.environ.get("TB_EMAIL_TOKEN_KEY", "")
+    if env:
+        return Fernet(env.encode())
+    key_file = config_dir() / "token.key"
+    ensure_private_dir(key_file.parent)
+    if not key_file.exists():
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(Fernet.generate_key())
+    os.chmod(key_file, 0o600)
+    return Fernet(key_file.read_bytes().strip())
+
+
+def _write_encrypted(path: Path, record: dict) -> None:
+    ensure_private_dir(path.parent)
+    blob = _fernet().encrypt(json.dumps(record).encode())
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(blob)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+    os.chmod(path, 0o600)
+
+
 def _warn_if_thunderbird(account: Account) -> str:
+    if account.provider == "gmail":
+        return load_google_client()[0]
     client_id, is_default = account.resolved_client_id()
     if is_default:
         print("WARNING: using Thunderbird's public OAuth client ID. The "
@@ -61,14 +120,28 @@ def _store(account: Account, token: dict) -> dict:
               "access_token": token.get("access_token", ""),
               "expires_at": time.time() + int(token.get("expires_in", 3600)),
               "scope": token.get("scope", "")}
-    write_private_json(account.token_file, record)
+    if account.provider == "gmail":
+        _write_encrypted(account.encrypted_token_file, record)
+    else:
+        write_private_json(account.token_file, record)
     return record
 
 
 def load_token(account: Account) -> dict:
+    enc = account.encrypted_token_file
+    if enc.exists():
+        try:
+            return json.loads(_fernet().decrypt(enc.read_bytes()))
+        except InvalidToken as exc:
+            raise AuthError(
+                f"cannot decrypt token for {account.name}; token.key "
+                "changed or corrupt. Re-auth: tb-email auth login "
+                f"--account {account.name} --provider gmail") from exc
     if not account.token_file.exists():
         raise AuthError(f"not signed in for {account.name}; run: "
-                        f"tb-email auth login --account {account.name}")
+                        f"tb-email auth login --account {account.name}"
+                        + (" --provider gmail"
+                           if account.provider == "gmail" else ""))
     return json.loads(account.token_file.read_text())
 
 
@@ -106,7 +179,8 @@ def access_token(account: Account, *, force_refresh: bool = False) -> str:
 
 
 def _client_secret(account: Account) -> str:
-    import os
+    if account.provider == "gmail":
+        return load_google_client()[1]
     return os.environ.get("TB_EMAIL_CLIENT_SECRET", "")
 
 
@@ -207,7 +281,63 @@ def login_auth_code(account: Account, *, port: int = 8765,
     return _store(account, _post_token(token_url, data))
 
 
+def parse_pasteback(pasted: str, expected_state: str) -> str:
+    """Extract auth code from a pasted redirect URL or bare code."""
+    pasted = pasted.strip()
+    if "://" in pasted or "code=" in pasted:
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query)
+        if q.get("state", [""])[0] not in ("", expected_state):
+            raise AuthError("state mismatch; possible CSRF, aborting login")
+        if "error" in q:
+            raise AuthError(f"sign-in failed: {q['error'][0]}")
+        code = q.get("code", [""])[0]
+        if not code:
+            raise AuthError("no code= in pasted URL; paste the full "
+                            "redirect URL from the browser address bar")
+        return code
+    if not pasted:
+        raise AuthError("nothing pasted; re-run login")
+    return pasted
+
+
+def login_gmail_pasteback(account: Account, *,
+                          input_fn=input) -> dict:
+    """Fitbit-style paste-back: works headless/on a VPS over SSH.
+
+    Prints a Google sign-in URL; Abem signs in on any device, browser
+    redirects to localhost (unreachable, expected), he pastes that
+    full redirect URL back here. Refresh token stored encrypted.
+    """
+    client_id, secret = load_google_client()
+    verifier = secrets.token_urlsafe(64)
+    challenge = base64.urlsafe_b64encode(
+        hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    state = secrets.token_urlsafe(16)
+    redirect = "http://localhost:8765/"
+    params = {"client_id": client_id, "response_type": "code",
+              "redirect_uri": redirect, "scope": " ".join(GMAIL_SCOPES),
+              "state": state, "code_challenge": challenge,
+              "code_challenge_method": "S256",
+              "login_hint": account.name,
+              "access_type": "offline", "prompt": "consent"}
+    url = GOOGLE_AUTH + "?" + urllib.parse.urlencode(params)
+    print(f"Open this URL and sign in as {account.name}:\n{url}\n"
+          "The browser will land on an unreachable localhost page; "
+          "that is expected. Copy the FULL address-bar URL.")
+    pasted = input_fn("Paste the redirect URL (or code) here: ")
+    code = parse_pasteback(pasted, state)
+    return _store(account, _post_token(GOOGLE_TOKEN, {
+        "client_id": client_id, "client_secret": secret,
+        "grant_type": "authorization_code", "code": code,
+        "redirect_uri": redirect, "code_verifier": verifier}))
+
+
 def login(account: Account, *, flow: str = "auth-code") -> dict:
+    if account.provider == "gmail":
+        if flow == "device-code":
+            raise AuthError("device-code is Microsoft-only; Gmail uses "
+                            "paste-back (default flow)")
+        return login_gmail_pasteback(account)
     if flow == "device-code":
         return login_device_code(account)
     return login_auth_code(account)
