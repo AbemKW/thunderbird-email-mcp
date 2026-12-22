@@ -26,8 +26,15 @@ from cryptography.fernet import Fernet, InvalidToken
 from .config import (Account, config_dir, ensure_private_dir,
                      google_client_secrets_file, write_private_json)
 
-M365_SCOPES = ["https://outlook.office.com/IMAP.AccessAsUser.All",
-               "https://outlook.office.com/SMTP.Send", "offline_access"]
+# IMAP (outlook.office.com) and Graph sendMail (graph.microsoft.com)
+# are separate token audiences: one consent at login, then the refresh
+# token mints a per-resource access token. SMTP.Send stays requested
+# for tenants where SMTP AUTH still works, but DSU disables it, so
+# m365 sends go through Graph (see smtp_client.send_message).
+M365_OUTLOOK_SCOPES = ["https://outlook.office.com/IMAP.AccessAsUser.All",
+                       "https://outlook.office.com/SMTP.Send"]
+M365_GRAPH_SCOPES = ["https://graph.microsoft.com/Mail.Send"]
+M365_SCOPES = M365_OUTLOOK_SCOPES + M365_GRAPH_SCOPES + ["offline_access"]
 GMAIL_SCOPES = ["https://mail.google.com/"]
 # Gmail uses your OWN Google Cloud OAuth client (Fitbit-style):
 # client_secret.json at TB_EMAIL_GOOGLE_CLIENT_SECRETS or
@@ -111,20 +118,52 @@ def _endpoints(account: Account) -> tuple[str, str, str, list[str]]:
     return f"{base}/authorize", f"{base}/token", f"{base}/devicecode", M365_SCOPES
 
 
-def _store(account: Account, token: dict) -> dict:
+def _store(account: Account, token: dict, resource: str = "default") -> dict:
+    """Persist tokens, caching access tokens per resource audience.
+
+    The legacy access_token/expires_at fields mirror the "default"
+    (IMAP/Gmail) token so older records and readers keep working;
+    other resources (e.g. "graph") live only under access_tokens.
+    A refresh for one resource must not evict another's cached token,
+    but the rotated refresh_token always replaces the stored one.
+    """
     if "refresh_token" not in token:
         raise AuthError("no refresh_token returned; offline_access scope "
                         "may have been denied. Re-run login.")
-    record = {"account": account.name, "provider": account.provider,
-              "refresh_token": token["refresh_token"],
-              "access_token": token.get("access_token", ""),
-              "expires_at": time.time() + int(token.get("expires_in", 3600)),
-              "scope": token.get("scope", "")}
+    try:
+        record = load_token(account)
+    except AuthError:
+        record = {}
+    expires_at = time.time() + int(token.get("expires_in", 3600))
+    cache = dict(record.get("access_tokens") or {})
+    if record.get("access_token") and "default" not in cache:
+        cache["default"] = {"access_token": record["access_token"],
+                            "expires_at": record.get("expires_at", 0),
+                            "scope": record.get("scope", "")}
+    cache[resource] = {"access_token": token.get("access_token", ""),
+                       "expires_at": expires_at,
+                       "scope": token.get("scope", "")}
+    record.update({"account": account.name, "provider": account.provider,
+                   "refresh_token": token["refresh_token"],
+                   "access_tokens": cache})
+    if resource == "default":
+        record.update({"access_token": token.get("access_token", ""),
+                       "expires_at": expires_at,
+                       "scope": token.get("scope", "")})
     if account.provider == "gmail":
         _write_encrypted(account.encrypted_token_file, record)
     else:
         write_private_json(account.token_file, record)
     return record
+
+
+def _store_login(account: Account, token: dict) -> dict:
+    # Login consents to both m365 audiences at once, so the returned
+    # access token's audience is ambiguous; drop it and let the first
+    # access_token() call mint the right one from the refresh token.
+    if account.provider != "gmail":
+        token = {**token, "access_token": "", "expires_in": 0}
+    return _store(account, token)
 
 
 def load_token(account: Account) -> dict:
@@ -154,13 +193,37 @@ def _post_token(url: str, data: dict) -> dict:
     return body
 
 
-def access_token(account: Account, *, force_refresh: bool = False) -> str:
+def _resource_scopes(account: Account, resource: str) -> list[str]:
+    if account.provider == "gmail":
+        if resource != "default":
+            raise AuthError(f"gmail has no {resource!r} token resource")
+        return GMAIL_SCOPES
+    if resource == "graph":
+        return M365_GRAPH_SCOPES + ["offline_access"]
+    if resource == "default":
+        return M365_OUTLOOK_SCOPES + ["offline_access"]
+    raise AuthError(f"unknown token resource {resource!r}")
+
+
+def access_token(account: Account, *, force_refresh: bool = False,
+                 resource: str = "default") -> str:
+    """Access token for one audience ("default" IMAP/Gmail, "graph").
+
+    Refresh requests only that resource's scopes: Microsoft rejects a
+    token request mixing outlook.office.com and graph.microsoft.com
+    scopes, and a token minted for one audience is useless at the other.
+    """
+    scopes = _resource_scopes(account, resource)
     record = load_token(account)
-    if not force_refresh and record.get("access_token") \
-            and record.get("expires_at", 0) > time.time() + 60:
-        return record["access_token"]
+    cached = (record.get("access_tokens") or {}).get(resource) or {}
+    if not cached and resource == "default":
+        cached = {"access_token": record.get("access_token", ""),
+                  "expires_at": record.get("expires_at", 0)}
+    if not force_refresh and cached.get("access_token") \
+            and cached.get("expires_at", 0) > time.time() + 60:
+        return cached["access_token"]
     client_id = _warn_if_thunderbird(account)
-    _, token_url, _, scopes = _endpoints(account)
+    _, token_url, _, _ = _endpoints(account)
     data = {"client_id": client_id, "grant_type": "refresh_token",
             "refresh_token": record["refresh_token"],
             "scope": " ".join(scopes)}
@@ -175,7 +238,8 @@ def access_token(account: Account, *, force_refresh: bool = False) -> str:
                         f"--account {account.name}") from exc
     if "refresh_token" not in token:      # Google may not rotate
         token["refresh_token"] = record["refresh_token"]
-    return _store(account, token)["access_token"]
+    _store(account, token, resource=resource)
+    return token.get("access_token", "")
 
 
 def _client_secret(account: Account) -> str:
@@ -210,7 +274,7 @@ def login_device_code(account: Account) -> dict:
             "device_code": dev["device_code"]}, timeout=30)
         body = resp.json()
         if resp.status_code == 200:
-            return _store(account, body)
+            return _store_login(account, body)
         err = body.get("error")
         if err == "authorization_pending":
             continue
@@ -278,7 +342,7 @@ def login_auth_code(account: Account, *, port: int = 8765,
     secret = _client_secret(account)
     if secret:
         data["client_secret"] = secret
-    return _store(account, _post_token(token_url, data))
+    return _store_login(account, _post_token(token_url, data))
 
 
 def parse_pasteback(pasted: str, expected_state: str) -> str:

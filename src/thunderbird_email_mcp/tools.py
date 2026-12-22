@@ -65,7 +65,11 @@ def send_email(to: str, subject: str, body: str, account: str,
     acct = _require_account(account)
     result = smtp_client.send(acct, to=to, subject=subject, body=body,
                               cc=cc, attachments=attachments)
-    # Best-effort Sent copy; SMTP submission does not file one on M365.
+    if result.get("via") == "graph":
+        # saveToSentItems already filed it; appending would duplicate.
+        result["sent_copy"] = "graph saveToSentItems"
+        return result
+    # Best-effort Sent copy for SMTP sends.
     try:
         msg = smtp_client.build_message(acct, to=to, subject=subject,
                                         body=body, cc=cc,
