@@ -5,8 +5,12 @@ Kerod's Windows `email-mcp` (classic Outlook COM), with Thunderbird
 OAuth as the account-authorization door and IMAP/SMTP XOAUTH2 as the
 engine. Built to run on a VPS (Omnis home) and on Alfred's VM.
 
-Status: scaffold + plan. No GitHub repo yet (awaiting Abem approval of
-name/visibility). Not proven against DSU tenant yet.
+Status: Phase 0/1 implemented (OAuth auth-code+PKCE and device-code,
+0600 token store, IMAP XOAUTH2 query/read, SMTP send, stdio MCP with
+17 tools mirroring email-mcp; calendar is a Phase 3 stub). Public repo:
+https://github.com/AbemKW/thunderbird-email-mcp
+Not yet proven against the DSU tenant: Phase 0 is Abem's one sign-in
+test. If an admin-approval screen appears, stop; do not request consent.
 
 ## Why not just run Thunderbird headless and read its maildir?
 
@@ -44,11 +48,15 @@ anti-footgun rule as email-mcp.
 IDs: IMAP UID + folder + account encoded as opaque entry_id
 (base64 JSON), replacing Outlook EntryID.
 
-## Quick start (once proven)
+## Quick start
 
 ```
 uvx --from git+https://github.com/AbemKW/thunderbird-email-mcp tb-email --help
+# Phase 0 consent test (auth-code default; --flow device-code also works)
 tb-email auth login --account Abem.Woldesenbet@trojans.dsu.edu
+# Own Azure app registration instead of Thunderbird's public client ID:
+#   tb-email auth login --account ... --client-id <your-app-id>
+#   (or TB_EMAIL_CLIENT_ID env; default prints a warning)
 tb-email mcp   # stdio MCP server
 ```
 
