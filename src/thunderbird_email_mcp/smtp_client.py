@@ -39,7 +39,9 @@ def send_message(account: Account, msg: EmailMessage) -> dict:
     auth_str = base64.b64encode(
         auth.xoauth2_string(account.name, token)).decode()
     with smtplib.SMTP(account.smtp_host, account.smtp_port, timeout=60) as s:
+        s.ehlo()
         s.starttls()
+        s.ehlo()
         code, resp = s.docmd("AUTH", "XOAUTH2 " + auth_str)
         if code != 235:
             raise RuntimeError(f"SMTP XOAUTH2 auth failed {code}: "
