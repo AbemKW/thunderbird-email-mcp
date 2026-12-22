@@ -45,6 +45,16 @@ def main(argv: list[str] | None = None) -> int:
     ps.add_argument("--account", required=True)
     ps.add_argument("--cc", default="")
 
+    prep = sub.add_parser("reply", help="threaded reply to a message")
+    prep.add_argument("--entry-id", required=True)
+    prep.add_argument("--body", required=True)
+    prep.add_argument("--account", default="",
+                      help="sending account (default: entry_id account)")
+    prep.add_argument("--cc", default="")
+    prep.add_argument("--reply-all", action="store_true")
+    prep.add_argument("--draft", action="store_true",
+                      help="save threaded draft instead of sending")
+
     sub.add_parser("mcp", help="run stdio MCP server")
 
     args = p.parse_args(argv)
@@ -74,6 +84,15 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(tools.send_email(
                 to=args.to, subject=args.subject, body=args.body,
                 account=args.account, cc=args.cc), indent=2))
+        elif args.command == "reply":
+            account = args.account
+            if not account:
+                from .ids import decode_entry_id
+                account = decode_entry_id(args.entry_id)["account"]
+            print(json.dumps(tools.reply_email(
+                entry_id=args.entry_id, body=args.body, account=account,
+                cc=args.cc, reply_all=args.reply_all,
+                send=not args.draft), indent=2))
         elif args.command == "mcp":
             from .server import run
             run()

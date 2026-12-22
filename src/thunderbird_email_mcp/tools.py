@@ -116,24 +116,56 @@ def list_drafts(account: str | None = None, limit: int = 20) -> list[dict]:
 def reply_email(entry_id: str, body: str, account: str,
                 cc: str = "", attachments: list[str] | None = None,
                 reply_all: bool = False, send: bool = True) -> dict:
+    """Threaded reply mirroring email-mcp Reply()/ReplyAll().
+
+    Recipients/subject derive from the original, new body sits above
+    the quoted original, extra cc is additive. m365 sends through
+    Graph reply/replyAll (Exchange sets threading); Gmail sends via
+    SMTP with In-Reply-To/References headers. Drafts append to IMAP
+    Drafts with headers intact.
+    """
     acct = _require_account(account)
     orig = read_email(entry_id, acct.name)
-    to = orig["from"]
-    if reply_all and orig.get("cc"):
-        cc = ", ".join(x for x in [cc, orig["cc"]] if x)
+    if send and acct.provider != "gmail":
+        return smtp_client.reply_graph(
+            acct, orig, body, reply_all=reply_all, cc=cc,
+            attachments=attachments)
+    from email.utils import getaddresses
+    to_addrs = [orig["from"]]
+    cc_parts = [cc] if cc.strip() else []
+    if reply_all:
+        seen = {a.lower() for _, a in getaddresses(to_addrs)}
+        seen.add(acct.name.lower())
+        for name, addr in getaddresses([orig.get("to", "")]):
+            if addr and addr.lower() not in seen:
+                seen.add(addr.lower())
+                to_addrs.append(f"{name} <{addr}>" if name else addr)
+        if orig.get("cc"):
+            cc_parts.append(orig["cc"])
     subject = orig["subject"]
     if not subject.lower().startswith("re:"):
         subject = "Re: " + subject
-    refs = " ".join(x for x in [orig.get("references", ""),
-                                orig.get("message_id", "")] if x)
+    refs = " ".join("".join(x.split()) for x in
+                    [orig.get("references", ""),
+                     orig.get("message_id", "")] if x.strip())
+    quoted = (body + "\n\n-----Original Message-----\n"
+              f"From: {orig.get('from', '')}\n"
+              f"Sent: {orig.get('date', '')}\n"
+              f"To: {orig.get('to', '')}\n"
+              + (f"Cc: {orig['cc']}\n" if orig.get("cc") else "")
+              + f"Subject: {orig.get('subject', '')}\n\n"
+              + (orig.get("body") or ""))
     msg = smtp_client.build_message(
-        acct, to=to, subject=subject, body=body, cc=cc,
-        attachments=attachments, in_reply_to=orig.get("message_id", ""),
+        acct, to=", ".join(to_addrs), subject=subject, body=quoted,
+        cc=", ".join(cc_parts), attachments=attachments,
+        in_reply_to="".join((orig.get("message_id") or "").split()),
         references=refs)
     if not send:
         return imap_client.append_message(acct, "drafts", msg.as_bytes(),
                                           "\\Draft \\Seen")
-    return smtp_client.send_message(acct, msg)
+    result = smtp_client.send_message(acct, msg)
+    result["in_reply_to"] = orig.get("message_id", "")
+    return result
 
 
 def forward_email(entry_id: str, to: str, account: str,
