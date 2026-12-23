@@ -57,7 +57,10 @@ def _decode(value: str | None) -> str:
     parts = []
     for chunk, charset in decode_header(value):
         if isinstance(chunk, bytes):
-            parts.append(chunk.decode(charset or "utf-8", "replace"))
+            try:
+                parts.append(chunk.decode(charset or "utf-8", "replace"))
+            except (LookupError, UnicodeError):
+                parts.append(chunk.decode("utf-8", "replace"))
         else:
             parts.append(chunk)
     return "".join(parts)
@@ -235,7 +238,11 @@ def html_to_text(markup: str) -> str:
 
 def _part_text(part: Message) -> str:
     payload = part.get_payload(decode=True) or b""
-    return payload.decode(part.get_content_charset() or "utf-8", "replace")
+    try:
+        return payload.decode(part.get_content_charset() or "utf-8",
+                              "replace")
+    except (LookupError, UnicodeError):
+        return payload.decode("utf-8", "replace")
 
 
 def body_text(msg: Message) -> str:
@@ -249,6 +256,9 @@ def body_text(msg: Message) -> str:
         elif part.get_content_type() == "text/html" and html_part is None:
             html_part = _part_text(part)
     if plain and plain.strip():
+        head = plain.lstrip()[:15].lower()
+        if head.startswith(("<!doctype", "<html")):
+            return html_to_text(plain)
         return plain
     if html_part:
         return html_to_text(html_part)
@@ -356,6 +366,24 @@ def download_attachments(account: Account, entry_id: str,
         _logout(conn)
 
 
+def _fetch_batch(conn, uids: list[int]) -> dict:
+    """One FETCH for many UIDs -> {uid: (raw, flags, received)}."""
+    typ, fetched = conn.uid("FETCH", ",".join(str(u) for u in uids),
+                            "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+    out = {}
+    for item in fetched or []:
+        if not isinstance(item, tuple):
+            continue
+        meta, raw = item[0], item[1]
+        flags = meta if isinstance(meta, bytes) else b""
+        m = re.search(rb"UID (\d+)", flags)
+        uid = int(m.group(1)) if m else (uids[0] if len(uids) == 1
+                                         else None)
+        if uid is not None:
+            out[uid] = (raw, flags, _parse_internaldate(flags))
+    return out
+
+
 def sweep(account: Account, received_after: str,
           limit_per_folder: int | None = None) -> dict:
     """Every folder, one connection, readonly + BODY.PEEK (never marks
@@ -383,7 +411,7 @@ def sweep(account: Account, received_after: str,
         for info in folders:
             folder = info["name"]
             if "\\Noselect" in info.get("flags", []) or \
-                    folder.lower().endswith("sync issues"):
+                    "sync issues" in folder.lower():
                 result["folders"].append(
                     {"folder": folder, "status": "skipped", "count": 0})
                 continue
@@ -401,26 +429,31 @@ def sweep(account: Account, received_after: str,
                 uids.sort(reverse=True)
                 if limit_per_folder is not None:
                     uids = uids[:limit_per_folder]
-                # Fetch in batches of UIDs over the one connection.
                 for start in range(0, len(uids), 50):
+                    batch = _fetch_batch(conn, uids[start:start + 50])
                     for uid in uids[start:start + 50]:
-                        typ, fetched = conn.uid(
-                            "FETCH", str(uid),
-                            "(FLAGS INTERNALDATE BODY.PEEK[])")
-                        raw, flags, received = _fetch_parts(fetched)
-                        if raw is None:
+                        if uid not in batch:
                             entry.setdefault("errors", []).append(
                                 f"uid {uid}: no body returned")
                             continue
-                        msg = email.message_from_bytes(raw)
-                        summary = _summarize(account, folder, uid,
-                                             validity, msg, flags,
-                                             received)
-                        if not matches_client(flt, summary):
+                        raw, flags, received = batch[uid]
+                        try:
+                            msg = email.message_from_bytes(raw)
+                            summary = _summarize(account, folder, uid,
+                                                 validity, msg, flags,
+                                                 received)
+                            if not matches_client(flt, summary):
+                                continue
+                            summary["body"] = body_text(msg)
+                        except Exception as exc:
+                            entry.setdefault("errors", []).append(
+                                f"uid {uid}: {type(exc).__name__}: {exc}")
                             continue
-                        summary["body"] = body_text(msg)
                         result["messages"].append(summary)
                         entry["count"] += 1
+                if entry.get("errors"):
+                    entry["status"] = "partial"
+                    result["status"] = "partial"
             except Exception as exc:
                 entry["status"] = "error"
                 entry["error"] = f"{type(exc).__name__}: {exc}"
