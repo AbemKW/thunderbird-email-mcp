@@ -11,15 +11,36 @@ from datetime import datetime, timedelta, timezone
 
 
 def parse_received(value) -> datetime:
-    """ISO date/datetime -> aware UTC datetime. Naive means UTC."""
+    """ISO datetime with offset -> aware UTC datetime.
+
+    A time with no offset is rejected, never read as UTC: that
+    silently shifts the window by the caller's local offset
+    (six hours for America/Chicago)."""
     if isinstance(value, datetime):
         dt = value
     else:
         text = str(value).strip().replace("Z", "+00:00")
         dt = datetime.fromisoformat(text)
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        raise ValueError(
+            f"received time needs a UTC offset (e.g. ...Z or "
+            f"...+00:00): {value!r}")
     return dt.astimezone(timezone.utc)
+
+
+def _received_bound(key: str, val) -> tuple[datetime, str]:
+    """(bound, operator) for received_after/before; wrong-direction
+    or unknown operators raise instead of being treated as a start."""
+    allowed = {"received_after": ("$gt", "$gte"),
+               "received_before": ("$lt", "$lte")}[key]
+    if isinstance(val, dict):
+        ops = [k for k in val if k in ("$gt", "$gte", "$lt", "$lte")]
+        if len(val) != 1 or len(ops) != 1 or ops[0] not in allowed:
+            raise ValueError(
+                f"unsupported operator for {key}: {val!r} "
+                f"(use plain value or {'/'.join(allowed)})")
+        return parse_received(val[ops[0]]), ops[0]
+    return parse_received(val), allowed[0]
 
 
 def _imap_quote(value: str) -> str:
@@ -39,9 +60,14 @@ def to_imap_search(flt: dict | None) -> list[str]:
             if len(subs) == 1:
                 terms += subs[0]
             elif subs:
-                expr = subs[-1]
+                # IMAP OR takes exactly two search-keys; a branch
+                # with several terms must be parenthesised or its
+                # grouping is lost (extra terms AND with the rest).
+                def grouped(t):
+                    return t if len(t) <= 2 else ["(" + " ".join(t) + ")"]
+                expr = grouped(subs[-1])
                 for s in reversed(subs[:-1]):
-                    expr = ["OR"] + s + expr
+                    expr = ["OR"] + grouped(s) + expr
                 terms += expr
         elif key in ("from", "to", "subject", "body"):
             needle = val.get("$contains") if isinstance(val, dict) else val
@@ -55,14 +81,15 @@ def to_imap_search(flt: dict | None) -> list[str]:
         elif key in ("received_after", "received_before"):
             # SINCE/BEFORE are whole-day; search a day wide, then
             # matches_client filters exactly on INTERNALDATE.
-            dt = parse_received(val.get("$gt") or val.get("$gte")
-                                or val.get("$lt") or val.get("$lte")
-                                if isinstance(val, dict) else val)
+            dt, _op = _received_bound(key, val)
             if key == "received_after":
                 terms += ["SINCE", (dt - timedelta(days=1))
                           .strftime("%d-%b-%Y")]
             else:
-                terms += ["BEFORE", (dt + timedelta(days=1))
+                # Two days wide: a message stamped ahead of UTC
+                # (INTERNALDATE zone) can fall outside a one-day
+                # BEFORE window; matches_client filters exactly.
+                terms += ["BEFORE", (dt + timedelta(days=2))
                           .strftime("%d-%b-%Y")]
         elif key == "has_attachments":
             pass  # client-side only; IMAP has no standard search key
@@ -87,12 +114,10 @@ def matches_client(flt: dict | None, msg: dict) -> bool:
             if not raw:
                 return False
             when = parse_received(raw)
-            bound = parse_received(val.get("$gt") or val.get("$gte")
-                                   or val.get("$lt") or val.get("$lte")
-                                   if isinstance(val, dict) else val)
-            if key == "received_after" and not when > bound:
-                return False
-            if key == "received_before" and not when < bound:
+            bound, op = _received_bound(key, val)
+            ok = {"$gt": when > bound, "$gte": when >= bound,
+                  "$lt": when < bound, "$lte": when <= bound}[op]
+            if not ok:
                 return False
         elif key == "has_attachments":
             if bool(msg.get("has_attachments")) != bool(val):

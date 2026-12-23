@@ -55,6 +55,17 @@ def main(argv: list[str] | None = None) -> int:
     prep.add_argument("--draft", action="store_true",
                       help="save threaded draft instead of sending")
 
+    psw = sub.add_parser(
+        "sweep", help="all-folder sweep with bodies (Finance/War Room)")
+    psw.add_argument("--received-after", required=True,
+                     help="ISO 8601 with offset, e.g. "
+                          "2026-12-16T00:00:00-06:00")
+    psw.add_argument("--account", default="")
+    psw.add_argument("--limit-per-folder", type=int, default=0)
+    psw.add_argument("--out", default="",
+                     help="write full JSON here (owner-only, 0600); "
+                          "stdout then carries only the summary")
+
     sub.add_parser("mcp", help="run stdio MCP server")
 
     args = p.parse_args(argv)
@@ -93,6 +104,41 @@ def main(argv: list[str] | None = None) -> int:
                 entry_id=args.entry_id, body=args.body, account=account,
                 cc=args.cc, reply_all=args.reply_all,
                 send=not args.draft), indent=2))
+        elif args.command == "sweep":
+            result = tools.sweep_emails(
+                args.received_after, account=args.account or None,
+                limit_per_folder=args.limit_per_folder)
+            if args.out:
+                import os
+                fd = os.open(args.out,
+                             os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                             0o600)
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        json.dump(result, fh, indent=2, default=str)
+                except Exception:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    raise
+                print(json.dumps({
+                    "ok": all(a["status"] != "error"
+                              for a in result["accounts"]),
+                    "out": args.out,
+                    "messages": len(result["messages"]),
+                    "accounts": [
+                        {"account": a["account"],
+                         "status": a["status"],
+                         **({"error": a["error"]}
+                            if a.get("error") else {})}
+                        for a in result["accounts"]]}, indent=2))
+            else:
+                print(json.dumps(result, indent=2, default=str))
+            if any(a["status"] == "error"
+                   for a in result["accounts"]):
+                return 1
         elif args.command == "mcp":
             from .server import run
             run()

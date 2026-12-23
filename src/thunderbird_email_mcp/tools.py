@@ -65,7 +65,8 @@ def query_emails(filter: str | dict | None = None, limit: int = 20,
 def sweep_emails(received_after: str, account: str | None = None,
                  limit_per_folder: int = 0) -> dict:
     """All folders, bodies, per-account/folder status. Never marks read.
-    received_after is ISO 8601; filtering is on INTERNALDATE."""
+    received_after is ISO 8601 WITH offset (naive is rejected);
+    filtering is on INTERNALDATE."""
     accounts = [find_account(account)] if account else load_accounts()
     result = {"received_after": received_after, "accounts": [],
               "messages": []}

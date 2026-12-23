@@ -27,7 +27,9 @@ SPECIAL_USE = {"drafts": "\\Drafts", "sent": "\\Sent",
 
 def connect(account: Account) -> imaplib.IMAP4_SSL:
     token = auth.access_token(account)
-    conn = imaplib.IMAP4_SSL(account.imap_host, account.imap_port)
+    # Timeout: a stalled server must not hang the run.
+    conn = imaplib.IMAP4_SSL(account.imap_host, account.imap_port,
+                             timeout=60)
     conn.authenticate("XOAUTH2",
                       lambda _: auth.xoauth2_string(account.name, token))
     return conn
@@ -66,15 +68,47 @@ def _decode(value: str | None) -> str:
     return "".join(parts)
 
 
-def list_folders(conn) -> list[dict]:
+_LIST_RE = re.compile(
+    r'^\(([^)]*)\)\s+(?:"((?:\\.|[^"])*)"|(NIL))\s+'
+    r'(?:"((?:\\.|[^"])*)"|(\S+))\s*$')
+
+
+def _unescape_quoted(text: str) -> str:
+    return text.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def list_folders_detailed(conn) -> tuple[list[dict], list[str]]:
+    """(folders, unparsable LIST lines). A failed LIST or an empty
+    mailbox raises: both used to look like an empty mailbox with
+    status ok, silently losing every message in it. Handles
+    unquoted names, NIL delimiters and escaped quotes in names."""
     typ, data = conn.list()
-    folders = []
+    if typ != "OK":
+        raise RuntimeError(f"LIST failed: {typ} {data!r}")
+    folders, bad = [], []
     for line in data or []:
-        text = line.decode() if isinstance(line, bytes) else line
-        m = re.match(r'\(([^)]*)\)\s+"([^"]*)"\s+"?([^"]+)"?$', text)
-        if m:
-            flags, _delim, name = m.groups()
-            folders.append({"name": name, "flags": flags.split()})
+        if line is None:
+            continue
+        text = line.decode("utf-8", "replace") \
+            if isinstance(line, bytes) else str(line)
+        m = _LIST_RE.match(text.strip())
+        if not m:
+            bad.append(text)
+            continue
+        flags = m.group(1)
+        name = _unescape_quoted(m.group(4)) if m.group(4) is not None \
+            else m.group(5)
+        folders.append({"name": name, "flags": flags.split()})
+    if not folders and not bad:
+        raise RuntimeError("LIST returned no folders")
+    return folders, bad
+
+
+def list_folders(conn) -> list[dict]:
+    folders, bad = list_folders_detailed(conn)
+    if bad:
+        raise RuntimeError(
+            f"unparsable LIST line(s): {bad!r}")
     return folders
 
 
@@ -149,7 +183,9 @@ def query(account: Account, flt: dict | None = None, *, limit: int = 20,
                 "SUBJECT DATE MESSAGE-ID CONTENT-TYPE)])")
             raw, flags, received = _fetch_parts(fetched)
             if raw is None:
-                continue
+                raise RuntimeError(
+                    f"FETCH uid {uid} in {folder!r} returned no "
+                    "message (deleted since SEARCH?)")
             msg = email.message_from_bytes(raw)
             summary = _summarize(account, folder, uid, validity, msg,
                                  flags, received)
@@ -208,22 +244,33 @@ class _HTMLToText(HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts, self._skip = [], 0
+        self.parts, self._skip_tags = [], []
 
     def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            # An unclosed <head> must not blank the whole body.
+            self._skip_tags = [t for t in self._skip_tags
+                               if t != "head"]
         if tag in self._SKIP:
-            self._skip += 1
+            self._skip_tags.append(tag)
+        elif tag in ("td", "th"):
+            # Separator, or side-by-side cells run together
+            # ("Amount due$12.34Jan 7").
+            self.parts.append(" ")
         elif tag in self._BREAK:
             self.parts.append("\n")
 
     def handle_endtag(self, tag):
-        if tag in self._SKIP and self._skip:
-            self._skip -= 1
+        if tag in self._SKIP:
+            if tag in self._skip_tags:
+                self._skip_tags.remove(tag)
+        elif tag in ("td", "th"):
+            self.parts.append(" ")
         elif tag in self._BREAK:
             self.parts.append("\n")
 
     def handle_data(self, data):
-        if not self._skip:
+        if not self._skip_tags:
             self.parts.append(data)
 
 
@@ -397,16 +444,25 @@ def sweep(account: Account, received_after: str,
               "folders": [], "messages": []}
     conn = connect(account)
     try:
-        folders = list_folders(conn)
+        folders, bad_lines = list_folders_detailed(conn)
+        if bad_lines:
+            result["status"] = "partial"
+            result["errors"] = [
+                f"unparsable LIST line: {line!r}" for line in bad_lines]
         if account.provider == "gmail":
+            # From the LIST already fetched (special_folder would
+            # re-LIST and raise on a line already reported above).
             keep = []
             for kind in ("all", "junk", "trash"):
-                try:
-                    name = special_folder(conn, kind)
-                except Exception:
-                    continue
-                if name not in keep:
+                flag = SPECIAL_USE[kind]
+                name = next((f["name"] for f in folders
+                             if flag in f["flags"]), None)
+                if name and name not in keep:
                     keep.append(name)
+            if not keep:
+                raise RuntimeError(
+                    "Gmail sweep: no All Mail/Spam/Trash folder "
+                    "in LIST")
             folders = [{"name": n, "flags": []} for n in keep]
         for info in folders:
             folder = info["name"]
@@ -427,7 +483,12 @@ def sweep(account: Account, received_after: str,
                 uids = [int(u) for u in
                         (data[0].split() if data and data[0] else [])]
                 uids.sort(reverse=True)
-                if limit_per_folder is not None:
+                if limit_per_folder is not None \
+                        and len(uids) > limit_per_folder:
+                    entry["truncated"] = True
+                    entry["available"] = len(uids)
+                    entry["status"] = "partial"
+                    result["status"] = "partial"
                     uids = uids[:limit_per_folder]
                 for start in range(0, len(uids), 50):
                     batch = _fetch_batch(conn, uids[start:start + 50])
@@ -437,6 +498,11 @@ def sweep(account: Account, received_after: str,
                                 f"uid {uid}: no body returned")
                             continue
                         raw, flags, received = batch[uid]
+                        if not received:
+                            entry.setdefault("errors", []).append(
+                                f"uid {uid}: no INTERNALDATE; "
+                                "cannot place it in the window")
+                            continue
                         try:
                             msg = email.message_from_bytes(raw)
                             summary = _summarize(account, folder, uid,
