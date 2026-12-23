@@ -7,6 +7,19 @@ silently match everything.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timedelta, timezone
+
+
+def parse_received(value) -> datetime:
+    """ISO date/datetime -> aware UTC datetime. Naive means UTC."""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip().replace("Z", "+00:00")
+        dt = datetime.fromisoformat(text)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _imap_quote(value: str) -> str:
@@ -39,6 +52,18 @@ def to_imap_search(flt: dict | None) -> list[str]:
             terms.append("UNSEEN" if val else "SEEN")
         elif key == "read":
             terms.append("SEEN" if val else "UNSEEN")
+        elif key in ("received_after", "received_before"):
+            # SINCE/BEFORE are whole-day; search a day wide, then
+            # matches_client filters exactly on INTERNALDATE.
+            dt = parse_received(val.get("$gt") or val.get("$gte")
+                                or val.get("$lt") or val.get("$lte")
+                                if isinstance(val, dict) else val)
+            if key == "received_after":
+                terms += ["SINCE", (dt - timedelta(days=1))
+                          .strftime("%d-%b-%Y")]
+            else:
+                terms += ["BEFORE", (dt + timedelta(days=1))
+                          .strftime("%d-%b-%Y")]
         elif key == "has_attachments":
             pass  # client-side only; IMAP has no standard search key
         else:
@@ -56,6 +81,18 @@ def matches_client(flt: dict | None, msg: dict) -> bool:
                 return False
         elif key == "$or":
             if not any(matches_client(s, msg) for s in val):
+                return False
+        elif key in ("received_after", "received_before"):
+            raw = msg.get("received")
+            if not raw:
+                return False
+            when = parse_received(raw)
+            bound = parse_received(val.get("$gt") or val.get("$gte")
+                                   or val.get("$lt") or val.get("$lte")
+                                   if isinstance(val, dict) else val)
+            if key == "received_after" and not when > bound:
+                return False
+            if key == "received_before" and not when < bound:
                 return False
         elif key == "has_attachments":
             if bool(msg.get("has_attachments")) != bool(val):

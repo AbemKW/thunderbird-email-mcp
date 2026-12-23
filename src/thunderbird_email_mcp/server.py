@@ -34,6 +34,17 @@ def query_emails(filter: str = "", limit: int = 20, account: str = "",
 
 
 @mcp.tool()
+def sweep_emails(received_after: str, account: str = "",
+                 limit_per_folder: int = 0) -> str:
+    """Sweep every folder (Gmail: All Mail+Spam+Trash) for mail received
+    after an ISO timestamp, bodies included, per-account/folder status.
+    Read-only; never marks mail read."""
+    return _json(t.sweep_emails, received_after=received_after,
+                 account=account or None,
+                 limit_per_folder=limit_per_folder)
+
+
+@mcp.tool()
 def read_email(entry_id: str, account: str = "") -> str:
     """Read full body + attachment list for one message."""
     return _json(t.read_email, entry_id=entry_id, account=account or None)

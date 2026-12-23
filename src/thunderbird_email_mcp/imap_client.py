@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 import email
+import html
 import imaplib
 import re
+from datetime import timezone
 from email.header import decode_header
 from email.message import Message
+from email.utils import parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
 from pathlib import Path
 
 from . import auth
@@ -27,6 +31,24 @@ def connect(account: Account) -> imaplib.IMAP4_SSL:
     conn.authenticate("XOAUTH2",
                       lambda _: auth.xoauth2_string(account.name, token))
     return conn
+
+
+def quote_mailbox(name: str) -> str:
+    """IMAP quoted-string for a mailbox name (spaces, brackets)."""
+    return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _parse_internaldate(meta: bytes) -> str:
+    m = re.search(rb'INTERNALDATE "([^"]+)"', meta or b"")
+    if not m:
+        return ""
+    try:
+        dt = parsedate_to_datetime(m.group(1).decode())
+    except (TypeError, ValueError):
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 def _decode(value: str | None) -> str:
@@ -85,13 +107,17 @@ def _uidvalidity(conn) -> int | None:
 
 
 def _summarize(account: Account, folder: str, uid: int,
-               uidvalidity, msg: Message, flags: bytes) -> dict:
+               uidvalidity, msg: Message, flags: bytes,
+               received: str = "") -> dict:
     has_att = any(p.get_content_disposition() == "attachment"
                   for p in msg.walk())
     return {
         "entry_id": encode_entry_id(account.name, folder, uid, uidvalidity),
         "account": account.name, "folder": folder, "uid": uid,
-        "from": _decode(msg.get("From")), "to": _decode(msg.get("To")),
+        "from": _decode(msg.get("From")),
+        "from_name": parseaddr(_decode(msg.get("From")))[0],
+        "received": received,
+        "to": _decode(msg.get("To")),
         "cc": _decode(msg.get("Cc")), "subject": _decode(msg.get("Subject")),
         "date": msg.get("Date", ""), "message_id": msg.get("Message-ID", ""),
         "unread": b"\\Seen" not in flags, "has_attachments": has_att,
@@ -103,7 +129,9 @@ def query(account: Account, flt: dict | None = None, *, limit: int = 20,
     conn = connect(account)
     try:
         folder = resolve_folder(conn, folder)
-        conn.select(folder, readonly=True)
+        typ, _ = conn.select(quote_mailbox(folder), readonly=True)
+        if typ != "OK":
+            raise RuntimeError(f"SELECT {folder!r} failed")
         validity = _uidvalidity(conn)
         typ, data = conn.uid("SEARCH", None, *to_imap_search(flt))
         uids = [int(u) for u in (data[0].split() if data and data[0] else [])]
@@ -114,13 +142,14 @@ def query(account: Account, flt: dict | None = None, *, limit: int = 20,
                 break
             typ, fetched = conn.uid(
                 "FETCH", str(uid),
-                "(FLAGS BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE "
-                "MESSAGE-ID CONTENT-TYPE)])")
-            raw, flags = _fetch_parts(fetched)
+                "(FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (FROM TO CC "
+                "SUBJECT DATE MESSAGE-ID CONTENT-TYPE)])")
+            raw, flags, received = _fetch_parts(fetched)
             if raw is None:
                 continue
             msg = email.message_from_bytes(raw)
-            summary = _summarize(account, folder, uid, validity, msg, flags)
+            summary = _summarize(account, folder, uid, validity, msg,
+                                 flags, received)
             # has_attachments from headers alone is unreliable; only
             # client-filter when the filter asks and type says multipart
             if flt and _needs_attachment_check(flt):
@@ -140,17 +169,20 @@ def _needs_attachment_check(flt: dict) -> bool:
                for k in ("$and", "$or") for s in flt.get(k, []))
 
 
-def _fetch_parts(fetched) -> tuple[bytes | None, bytes]:
-    raw, flags = None, b""
+def _fetch_parts(fetched) -> tuple[bytes | None, bytes, str]:
+    raw, flags, received = None, b"", ""
     for item in fetched or []:
         if isinstance(item, tuple):
             meta, raw = item[0], item[1]
             flags = meta if isinstance(meta, bytes) else b""
-    return raw, flags
+            received = _parse_internaldate(flags)
+    return raw, flags, received
 
 
 def _select_for_entry(conn, entry: dict) -> None:
-    conn.select(entry["folder"])
+    typ, _ = conn.select(quote_mailbox(entry["folder"]))
+    if typ != "OK":
+        raise RuntimeError(f"SELECT {entry['folder']!r} failed")
     validity = _uidvalidity(conn)
     if entry["uidvalidity"] is not None and validity is not None \
             and int(entry["uidvalidity"]) != validity:
@@ -158,25 +190,69 @@ def _select_for_entry(conn, entry: dict) -> None:
                          "re-run query_emails for fresh ids")
 
 
-def _fetch_message(conn, uid: int) -> tuple[Message, bytes]:
-    typ, fetched = conn.uid("FETCH", str(uid), "(FLAGS BODY.PEEK[])")
-    raw, flags = _fetch_parts(fetched)
+def _fetch_message(conn, uid: int) -> tuple[Message, bytes, str]:
+    typ, fetched = conn.uid("FETCH", str(uid),
+                            "(FLAGS INTERNALDATE BODY.PEEK[])")
+    raw, flags, received = _fetch_parts(fetched)
     if raw is None:
         raise LookupError(f"message uid {uid} not found")
-    return email.message_from_bytes(raw), flags
+    return email.message_from_bytes(raw), flags, received
+
+
+class _HTMLToText(HTMLParser):
+    _SKIP = {"script", "style", "head"}
+    _BREAK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self._skip = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self._SKIP:
+            self._skip += 1
+        elif tag in self._BREAK:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in self._SKIP and self._skip:
+            self._skip -= 1
+        elif tag in self._BREAK:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self._skip:
+            self.parts.append(data)
+
+
+def html_to_text(markup: str) -> str:
+    parser = _HTMLToText()
+    parser.feed(markup)
+    text = html.unescape("".join(parser.parts))
+    lines = [re.sub(r"[ \t]+", " ", ln).strip()
+             for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _part_text(part: Message) -> str:
+    payload = part.get_payload(decode=True) or b""
+    return payload.decode(part.get_content_charset() or "utf-8", "replace")
 
 
 def body_text(msg: Message) -> str:
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_type() == "text/plain" \
-                    and part.get_content_disposition() != "attachment":
-                payload = part.get_payload(decode=True) or b""
-                return payload.decode(part.get_content_charset() or "utf-8",
-                                      "replace")
-        return ""
-    payload = msg.get_payload(decode=True) or b""
-    return payload.decode(msg.get_content_charset() or "utf-8", "replace")
+    parts = list(msg.walk()) if msg.is_multipart() else [msg]
+    plain = html_part = None
+    for part in parts:
+        if part.get_content_disposition() == "attachment":
+            continue
+        if part.get_content_type() == "text/plain" and plain is None:
+            plain = _part_text(part)
+        elif part.get_content_type() == "text/html" and html_part is None:
+            html_part = _part_text(part)
+    if plain and plain.strip():
+        return plain
+    if html_part:
+        return html_to_text(html_part)
+    return plain or ""
 
 
 def read(account: Account, entry_id: str) -> dict:
@@ -184,9 +260,9 @@ def read(account: Account, entry_id: str) -> dict:
     conn = connect(account)
     try:
         _select_for_entry(conn, entry)
-        msg, flags = _fetch_message(conn, entry["uid"])
+        msg, flags, received = _fetch_message(conn, entry["uid"])
         out = _summarize(account, entry["folder"], entry["uid"],
-                         entry["uidvalidity"], msg, flags)
+                         entry["uidvalidity"], msg, flags, received)
         out["body"] = body_text(msg)
         out["attachments"] = [
             {"filename": safe_filename(_decode(p.get_filename())),
@@ -222,7 +298,7 @@ def append_message(account: Account, folder_kind: str, raw: bytes,
     conn = connect(account)
     try:
         folder = special_folder(conn, folder_kind)
-        typ, data = conn.append(folder, flags or None, None, raw)
+        typ, data = conn.append(quote_mailbox(folder), flags or None, None, raw)
         if typ != "OK":
             raise RuntimeError(f"APPEND to {folder} failed: {data}")
         return {"ok": True, "folder": folder}
@@ -238,7 +314,7 @@ def delete_message(account: Account, entry_id: str) -> dict:
         trash = special_folder(conn, "trash")
         _select_for_entry(conn, entry)
         if entry["folder"] != trash:
-            conn.uid("COPY", str(entry["uid"]), trash)
+            conn.uid("COPY", str(entry["uid"]), quote_mailbox(trash))
         conn.uid("STORE", str(entry["uid"]), "+FLAGS", "(\\Deleted)")
         conn.expunge()
         return {"ok": True, "moved_to": trash}
@@ -261,7 +337,7 @@ def download_attachments(account: Account, entry_id: str,
     conn = connect(account)
     try:
         _select_for_entry(conn, entry)
-        msg, _ = _fetch_message(conn, entry["uid"])
+        msg, _, _ = _fetch_message(conn, entry["uid"])
         dest = Path(out_dir)
         dest.mkdir(parents=True, exist_ok=True)
         saved = []
@@ -278,6 +354,83 @@ def download_attachments(account: Account, entry_id: str,
         return {"ok": True, "saved": saved}
     finally:
         _logout(conn)
+
+
+def sweep(account: Account, received_after: str,
+          limit_per_folder: int | None = None) -> dict:
+    """Every folder, one connection, readonly + BODY.PEEK (never marks
+    read), bodies included. Gmail: All Mail + Spam + Trash only, to
+    avoid label duplicates. Per-folder failures are reported, never
+    silently dropped. Sync Issues is skipped (Outlook parity)."""
+    from .filters import parse_received
+    bound = parse_received(received_after)
+    flt = {"received_after": bound.isoformat()}
+    result = {"account": account.name, "status": "ok",
+              "folders": [], "messages": []}
+    conn = connect(account)
+    try:
+        folders = list_folders(conn)
+        if account.provider == "gmail":
+            keep = []
+            for kind in ("all", "junk", "trash"):
+                try:
+                    name = special_folder(conn, kind)
+                except Exception:
+                    continue
+                if name not in keep:
+                    keep.append(name)
+            folders = [{"name": n, "flags": []} for n in keep]
+        for info in folders:
+            folder = info["name"]
+            if "\\Noselect" in info.get("flags", []) or \
+                    folder.lower().endswith("sync issues"):
+                result["folders"].append(
+                    {"folder": folder, "status": "skipped", "count": 0})
+                continue
+            entry = {"folder": folder, "status": "ok", "count": 0}
+            try:
+                typ, _ = conn.select(quote_mailbox(folder), readonly=True)
+                if typ != "OK":
+                    raise RuntimeError("SELECT failed")
+                validity = _uidvalidity(conn)
+                typ, data = conn.uid("SEARCH", None, *to_imap_search(flt))
+                if typ != "OK":
+                    raise RuntimeError("SEARCH failed")
+                uids = [int(u) for u in
+                        (data[0].split() if data and data[0] else [])]
+                uids.sort(reverse=True)
+                if limit_per_folder is not None:
+                    uids = uids[:limit_per_folder]
+                # Fetch in batches of UIDs over the one connection.
+                for start in range(0, len(uids), 50):
+                    for uid in uids[start:start + 50]:
+                        typ, fetched = conn.uid(
+                            "FETCH", str(uid),
+                            "(FLAGS INTERNALDATE BODY.PEEK[])")
+                        raw, flags, received = _fetch_parts(fetched)
+                        if raw is None:
+                            entry.setdefault("errors", []).append(
+                                f"uid {uid}: no body returned")
+                            continue
+                        msg = email.message_from_bytes(raw)
+                        summary = _summarize(account, folder, uid,
+                                             validity, msg, flags,
+                                             received)
+                        if not matches_client(flt, summary):
+                            continue
+                        summary["body"] = body_text(msg)
+                        result["messages"].append(summary)
+                        entry["count"] += 1
+            except Exception as exc:
+                entry["status"] = "error"
+                entry["error"] = f"{type(exc).__name__}: {exc}"
+                result["status"] = "partial"
+            result["folders"].append(entry)
+    finally:
+        _logout(conn)
+    result["messages"].sort(key=lambda m: m.get("received") or "",
+                            reverse=True)
+    return result
 
 
 def _logout(conn) -> None:
