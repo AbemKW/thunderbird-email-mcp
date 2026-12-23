@@ -119,29 +119,30 @@ def reply_email(entry_id: str, body: str, account: str,
     """Threaded reply mirroring email-mcp Reply()/ReplyAll().
 
     Recipients/subject derive from the original, new body sits above
-    the quoted original, extra cc is additive. m365 sends through
-    Graph reply/replyAll (Exchange sets threading); Gmail sends via
-    SMTP with In-Reply-To/References headers. Drafts append to IMAP
-    Drafts with headers intact.
+    the quoted original, extra cc is additive and deduped. Threading
+    headers (In-Reply-To, References, child Thread-Index) ride in
+    the MIME: Gmail sends it via SMTP, m365 via Graph MIME sendMail
+    under Mail.Send only -- no Graph read scope, so no admin consent
+    (Mail.ReadBasic hit DSU's admin wall 2026-12-22). Drafts append
+    to IMAP Drafts with headers intact.
     """
     acct = _require_account(account)
     orig = read_email(entry_id, acct.name)
-    if send and acct.provider != "gmail":
-        return smtp_client.reply_graph(
-            acct, orig, body, reply_all=reply_all, cc=cc,
-            attachments=attachments)
     from email.utils import getaddresses
     to_addrs = [orig["from"]]
-    cc_parts = [cc] if cc.strip() else []
+    seen = {a.lower() for _, a in getaddresses(to_addrs)}
+    seen.add(acct.name.lower())
     if reply_all:
-        seen = {a.lower() for _, a in getaddresses(to_addrs)}
-        seen.add(acct.name.lower())
         for name, addr in getaddresses([orig.get("to", "")]):
             if addr and addr.lower() not in seen:
                 seen.add(addr.lower())
                 to_addrs.append(f"{name} <{addr}>" if name else addr)
-        if orig.get("cc"):
-            cc_parts.append(orig["cc"])
+    cc_parts = []
+    for header in ([orig.get("cc", "")] if reply_all else []) + [cc]:
+        for name, addr in getaddresses([header or ""]):
+            if addr and addr.lower() not in seen:
+                seen.add(addr.lower())
+                cc_parts.append(f"{name} <{addr}>" if name else addr)
     subject = orig["subject"]
     if not subject.lower().startswith("re:"):
         subject = "Re: " + subject
@@ -159,12 +160,17 @@ def reply_email(entry_id: str, body: str, account: str,
         acct, to=", ".join(to_addrs), subject=subject, body=quoted,
         cc=", ".join(cc_parts), attachments=attachments,
         in_reply_to="".join((orig.get("message_id") or "").split()),
-        references=refs)
+        references=refs,
+        thread_index=smtp_client.child_thread_index(
+            orig.get("thread_index", "")),
+        thread_topic=orig.get("thread_topic", ""))
     if not send:
         return imap_client.append_message(acct, "drafts", msg.as_bytes(),
                                           "\\Draft \\Seen")
     result = smtp_client.send_message(acct, msg)
     result["in_reply_to"] = orig.get("message_id", "")
+    if str(result.get("via", "")).startswith("graph"):
+        result["sent_copy"] = "graph saveToSentItems"
     return result
 
 

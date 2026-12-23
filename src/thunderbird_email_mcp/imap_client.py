@@ -195,6 +195,11 @@ def read(account: Account, entry_id: str) -> dict:
             if p.get_content_disposition() == "attachment"]
         out["in_reply_to"] = msg.get("In-Reply-To", "")
         out["references"] = msg.get("References", "")
+        # Exchange threading headers; a reply extends Thread-Index so
+        # Outlook groups it even where References alone would not.
+        out["thread_index"] = "".join(
+            (msg.get("Thread-Index") or "").split())
+        out["thread_topic"] = _decode(msg.get("Thread-Topic"))
         return out
     finally:
         _logout(conn)

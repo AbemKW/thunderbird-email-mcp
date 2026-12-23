@@ -116,12 +116,32 @@ def test_graph_send_failure_raises(monkeypatch):
         smtp_client.send_message(acct, msg)
 
 
-def test_graph_threaded_reply_refused_not_unthreaded(monkeypatch):
+def test_graph_threaded_reply_sends_mime_not_json(monkeypatch):
+    # JSON sendMail would drop In-Reply-To/References (x- headers
+    # only); the MIME form carries them under Mail.Send alone.
     acct = Account(name="a@dsu.edu")
+    monkeypatch.setattr(auth, "access_token",
+                        lambda account, resource="default": "t")
+    seen = {}
+
+    class Resp:
+        status_code = 202
+        text = ""
+
+    def fake_post(url, timeout, headers, json=None, content=None):
+        seen.update(headers=headers, json=json, content=content)
+        return Resp()
+
+    monkeypatch.setattr(smtp_client.httpx, "post", fake_post)
     msg = build_message(acct, to="b@dsu.edu", subject="Re: s", body="b",
                         in_reply_to="<m1>", references="<m0> <m1>")
-    with pytest.raises(RuntimeError, match="In-Reply-To"):
-        smtp_client.send_message(acct, msg)
+    result = smtp_client.send_message(acct, msg)
+    assert result["via"] == "graph-mime"
+    assert seen["json"] is None
+    assert seen["headers"]["Content-Type"] == "text/plain"
+    raw = base64.b64decode(seen["content"]).decode()
+    assert "In-Reply-To: <m1>" in raw
+    assert "References: <m0> <m1>" in raw
 
 
 def test_gmail_still_smtp(monkeypatch):

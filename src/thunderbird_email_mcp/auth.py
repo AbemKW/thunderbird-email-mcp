@@ -33,13 +33,12 @@ from .config import (Account, config_dir, ensure_private_dir,
 # m365 sends go through Graph (see smtp_client.send_message).
 M365_OUTLOOK_SCOPES = ["https://outlook.office.com/IMAP.AccessAsUser.All",
                        "https://outlook.office.com/SMTP.Send"]
-# Mail.ReadBasic is only for resolving an IMAP Message-ID to the Graph
-# message id before a threaded reply/replyAll (list messages, metadata
-# only). It is minted as its own resource ("graph-read") so that, until
-# the user re-consents to it, plain sendMail (Mail.Send only) keeps
-# working instead of every Graph mint failing on the unconsented scope.
-M365_GRAPH_SCOPES = ["https://graph.microsoft.com/Mail.Send",
-                     "https://graph.microsoft.com/Mail.ReadBasic"]
+# Mail.Send only. Threaded replies ride in the MIME itself
+# (In-Reply-To/References/Thread-Index via Graph MIME sendMail), so no
+# Graph read scope is needed -- requesting Mail.ReadBasic at login hit
+# DSU's admin-approval wall on 2026-12-22, while Mail.Send was already
+# consented for the Thunderbird client.
+M365_GRAPH_SCOPES = ["https://graph.microsoft.com/Mail.Send"]
 M365_SCOPES = M365_OUTLOOK_SCOPES + M365_GRAPH_SCOPES + ["offline_access"]
 GMAIL_SCOPES = ["https://mail.google.com/"]
 # Gmail uses your OWN Google Cloud OAuth client (Fitbit-style):
@@ -206,9 +205,6 @@ def _resource_scopes(account: Account, resource: str) -> list[str]:
         return GMAIL_SCOPES
     if resource == "graph":
         return ["https://graph.microsoft.com/Mail.Send", "offline_access"]
-    if resource == "graph-read":
-        return ["https://graph.microsoft.com/Mail.ReadBasic",
-                "offline_access"]
     if resource == "default":
         return M365_OUTLOOK_SCOPES + ["offline_access"]
     raise AuthError(f"unknown token resource {resource!r}")
