@@ -14,7 +14,7 @@ from . import auth, imap_client, smtp_client
 from .config import find_account, load_accounts
 from .ids import decode_entry_id
 
-TOOLS = ["list_accounts", "query_emails", "read_email", "send_email",
+TOOLS = ["list_accounts", "query_emails", "sweep_emails", "read_email", "send_email",
          "draft_email", "edit_draft", "delete_draft", "list_drafts",
          "reply_email", "forward_email", "download_attachments",
          "force_sync", "mark_as_read", "list_calendar",
@@ -30,8 +30,10 @@ def _account_for_entry(entry_id: str, account: str | None):
 def list_accounts() -> list[dict]:
     return [{"name": a.name, "provider": a.provider,
              "imap_host": a.imap_host, "smtp_host": a.smtp_host,
-             "signed_in": (a.token_file.exists()
-                           or a.encrypted_token_file.exists())}
+             # Honest name: a token file can exist while the token is
+             # expired/revoked; only a live call proves sign-in.
+             "token_file_exists": (a.token_file.exists()
+                                   or a.encrypted_token_file.exists())}
             for a in load_accounts()]
 
 
@@ -42,11 +44,51 @@ def query_emails(filter: str | dict | None = None, limit: int = 20,
     if account:
         return imap_client.query(find_account(account), flt, limit=limit,
                                  folder=folder, order_by=order_by)
+    # Limit is per account; truncating the concatenation silently
+    # dropped later accounts. Failures name the account, never vanish.
     out: list[dict] = []
+    errors = []
     for acct in load_accounts():
-        out += imap_client.query(acct, flt, limit=limit, folder=folder,
-                                 order_by=order_by)
-    return out[:limit]
+        try:
+            out += imap_client.query(acct, flt, limit=limit,
+                                     folder=folder, order_by=order_by)
+        except Exception as exc:
+            errors.append(f"{acct.name}: {type(exc).__name__}: {exc}")
+    if errors:
+        raise RuntimeError("query failed for " + "; ".join(errors)
+                           + f" ({len(out)} messages from other accounts "
+                           "were not returned; use sweep_emails for "
+                           "per-account status)")
+    return out
+
+
+def sweep_emails(received_after: str, account: str | None = None,
+                 limit_per_folder: int = 0) -> dict:
+    """All folders, bodies, per-account/folder status. Never marks read.
+    received_after is ISO 8601 WITH offset (naive is rejected);
+    filtering is on INTERNALDATE."""
+    accounts = [find_account(account)] if account else load_accounts()
+    if not accounts:
+        # An empty sweep is a configuration error, not success:
+        # callers must not read "no messages, exit 0" as "no mail".
+        raise RuntimeError("no accounts configured; run: tb-email "
+                           "auth login --account you@example.com")
+    result = {"received_after": received_after, "accounts": [],
+              "messages": []}
+    for acct in accounts:
+        try:
+            swept = imap_client.sweep(
+                acct, received_after,
+                limit_per_folder=limit_per_folder or None)
+        except Exception as exc:
+            swept = {"account": acct.name, "status": "error",
+                     "error": f"{type(exc).__name__}: {exc}",
+                     "folders": [], "messages": []}
+        result["messages"] += swept.pop("messages")
+        result["accounts"].append(swept)
+    result["messages"].sort(key=lambda m: m.get("received") or "",
+                            reverse=True)
+    return result
 
 
 def read_email(entry_id: str, account: str | None = None) -> dict:
