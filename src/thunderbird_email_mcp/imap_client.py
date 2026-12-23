@@ -453,16 +453,28 @@ def sweep(account: Account, received_after: str,
             # From the LIST already fetched (special_folder would
             # re-LIST and raise on a line already reported above).
             keep = []
+            labels = {"all": "All Mail", "junk": "Spam",
+                      "trash": "Trash"}
+            missing = []
             for kind in ("all", "junk", "trash"):
                 flag = SPECIAL_USE[kind]
                 name = next((f["name"] for f in folders
                              if flag in f["flags"]), None)
                 if name and name not in keep:
                     keep.append(name)
-            if not keep:
+                elif not name:
+                    missing.append(kind)
+            if "all" in missing:
+                # All Mail hidden from IMAP: sweeping only Spam/Trash
+                # and reporting ok would silently skip the mailbox.
                 raise RuntimeError(
-                    "Gmail sweep: no All Mail/Spam/Trash folder "
-                    "in LIST")
+                    "Gmail sweep: All Mail folder missing from LIST "
+                    "(hidden from IMAP?); refusing to report a "
+                    "Spam/Trash-only sweep as complete")
+            for kind in missing:
+                result["status"] = "partial"
+                result.setdefault("errors", []).append(
+                    f"Gmail {labels[kind]} folder missing from LIST")
             folders = [{"name": n, "flags": []} for n in keep]
         for info in folders:
             folder = info["name"]

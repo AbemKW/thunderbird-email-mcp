@@ -68,6 +68,11 @@ def sweep_emails(received_after: str, account: str | None = None,
     received_after is ISO 8601 WITH offset (naive is rejected);
     filtering is on INTERNALDATE."""
     accounts = [find_account(account)] if account else load_accounts()
+    if not accounts:
+        # An empty sweep is a configuration error, not success:
+        # callers must not read "no messages, exit 0" as "no mail".
+        raise RuntimeError("no accounts configured; run: tb-email "
+                           "auth login --account you@example.com")
     result = {"received_after": received_after, "accounts": [],
               "messages": []}
     for acct in accounts:

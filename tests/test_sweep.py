@@ -281,3 +281,52 @@ def test_cli_sweep_out_owner_only(tmp_path, monkeypatch, capsys):
     assert _json.loads(out_file.read_text())["messages"]
     summary = capsys.readouterr().out
     assert "secret" not in summary and '"messages": 1' in summary
+
+
+# --- Omnis review fixes (turn 11): last two silent-success cases ---
+
+class GmailConn(FakeConn):
+    def __init__(self, lines):
+        super().__init__()
+        self._lines = lines
+
+    def list(self):
+        return "OK", self._lines
+
+
+def test_gmail_all_mail_missing_is_account_error(monkeypatch):
+    # All Mail hidden from IMAP: Inbox/Spam/Trash only. Sweeping
+    # Spam+Trash and reporting ok would silently skip the mailbox.
+    conn = GmailConn([
+        b'(\\HasNoChildren) "/" "INBOX"',
+        b'(\\HasNoChildren \\Junk) "/" "[Gmail]/Spam"',
+        b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
+    ])
+    monkeypatch.setattr(imap_client, "connect", lambda acct: conn)
+    with pytest.raises(RuntimeError, match="All Mail"):
+        imap_client.sweep(Account(name="g@gmail.com", provider="gmail"),
+                          "2026-12-16T00:00:00Z")
+
+
+def test_gmail_spam_missing_is_partial_and_named(monkeypatch):
+    conn = GmailConn([
+        b'(\\HasNoChildren) "/" "INBOX"',
+        b'(\\HasNoChildren \\All) "/" "[Gmail]/All Mail"',
+        b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
+    ])
+    monkeypatch.setattr(imap_client, "connect", lambda acct: conn)
+    out = imap_client.sweep(
+        Account(name="g@gmail.com", provider="gmail"),
+        "2026-12-16T00:00:00Z")
+    assert out["status"] == "partial"
+    assert any("Spam" in e for e in out["errors"])
+    assert out["messages"]
+
+
+def test_sweep_no_accounts_is_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("TB_EMAIL_HOME", str(tmp_path / "tb"))
+    with pytest.raises(RuntimeError, match="no accounts"):
+        tools.sweep_emails("2026-12-16T00:00:00Z")
+    from thunderbird_email_mcp import cli
+    assert cli.main(["sweep", "--received-after",
+                     "2026-12-16T00:00:00-06:00"]) == 1
